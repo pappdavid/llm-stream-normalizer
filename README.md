@@ -1,6 +1,16 @@
 # llm-stream-normalizer
 
+Live demo: https://pappdavid.github.io/llm-stream-normalizer/
+
 Personal demo, built Dec 2026 by David Papp.
+
+![Browser demo showing raw SSE and normalized events](docs/screenshot.png)
+
+### Rebuild the demo
+
+Run `npm ci` then `npm run build:demo`. This bundles the real library from `src/` and all nine synthetic fixtures into `docs/demo.js` using esbuild. Commit the generated bundle alongside the HTML and CSS. Serve `docs/` with `python3 -m http.server 8000 --directory docs` and open `http://localhost:8000/`. The demo is entirely static, processes pasted input locally, and works offline once loaded. To publish, configure GitHub Pages to serve `/docs` from the default branch.
+
+For browser verification, run `npx playwright install chromium` if needed, start the server above, and run `npm run check:demo` in another terminal. It checks every fixture in both playback modes, pasted input, cancellation, offline operation, and mobile/dark layouts, then saves `docs/screenshot.png`.
 
 A small TypeScript library and CLI that takes a streamed chat response with tool calls from one of three providers and turns it into a single event shape:
 

@@ -25,6 +25,8 @@
   },
   "scripts": {
     "build": "tsc -p tsconfig.build.json",
+    "build:demo": "npx esbuild demo/main.js --bundle --format=iife --target=es2020 --loader:.sse=text --minify --outfile=docs/demo.js",
+    "check:demo": "npm run build && node scripts/check-demo.cjs",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
     "cli": "node dist/cli.js",
@@ -32,6 +34,8 @@
   },
   "devDependencies": {
     "@types/node": "20.19.43",
+    "esbuild": "0.28.2",
+    "playwright": "1.65.2",
     "typescript": "5.9.3",
     "vitest": "4.1.12"
   }
