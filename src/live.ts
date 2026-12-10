@@ -1,17 +1,11 @@
 import type { Provider } from "./types.js";
 
-// Optional live mode: one streaming request with a `get_weather` tool. CLI only, never used by tests.
+// Optional live mode: one streaming request with a `get_weather` tool. Tests only use a stub fetch.
+// There is no default model: model names get retired, so the caller must pass --model.
 export const API_KEY_ENV: Record<Provider, string> = {
   openai: "OPENAI_API_KEY",
   anthropic: "ANTHROPIC_API_KEY",
   gemini: "GEMINI_API_KEY",
-};
-
-// Defaults can go stale as providers retire models; override with --model.
-export const DEFAULT_MODEL: Record<Provider, string> = {
-  openai: "gpt-4.1-mini",
-  anthropic: "claude-haiku-5-5",
-  gemini: "gemini-2.5-flash",
 };
 
 const TOOL = {
@@ -75,9 +69,10 @@ export async function openLiveStream(
   apiKey: string,
   model: string,
   prompt: string,
+  fetchImpl: typeof fetch = fetch,
 ): Promise<AsyncIterable<Uint8Array>> {
   const req = buildLiveRequest(provider, apiKey, model, prompt);
-  const res = await fetch(req.url, { method: "POST", headers: req.headers, body: JSON.stringify(req.body) });
+  const res = await fetchImpl(req.url, { method: "POST", headers: req.headers, body: JSON.stringify(req.body) });
   if (!res.ok || !res.body) {
     const detail = await res.text().catch(() => "");
     throw new Error(`${provider} returned HTTP ${res.status}: ${detail.slice(0, 500)}`);

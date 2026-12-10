@@ -11,19 +11,34 @@ const REASONS: Record<string, FinishReason> = {
 
 /**
  * OpenAI Chat Completions streaming (`stream: true`).
- * Each SSE `data:` line is a `chat.completion.chunk`; the stream ends with `data: [DONE]`.
- * With `stream_options.include_usage`, a final chunk with empty `choices` carries usage,
- * so the finish event is held back until `[DONE]` (or end of input).
+ * Each SSE `data:` line is a `chat.completion.chunk`; the stream is only complete at `data: [DONE]`.
+ * With `stream_options.include_usage`, a chunk with empty `choices` carries usage before `[DONE]`.
+ * Tool calls are closed by `finish_reason`. Legacy `delta.function_call` is handled as one tool call.
+ * Refusal text is emitted as text, and a refused `stop` becomes "content-filter".
  * Only choice index 0 is normalised.
  */
 export function openaiAdapter(ctx: Context): Adapter {
   const tools = new ToolCalls(ctx);
-  const fin = new Finisher(ctx, tools);
-  const idsByIndex = new Map<number, string>();
+  const fin = new Finisher(ctx, tools, "[DONE]");
+  const idsByKey = new Map<string, string>();
+  let refused = false;
+
+  function call(key: string, id: string | undefined, fn: Record<string, unknown>): NormalizedEvent[] {
+    const out: NormalizedEvent[] = [];
+    let known = idsByKey.get(key);
+    if (known === undefined) {
+      known = id ?? `call_${key}`;
+      idsByKey.set(key, known);
+      out.push(...tools.start(known, str(fn.name) ?? ""));
+    }
+    const args = str(fn.arguments);
+    if (args !== undefined) out.push(...tools.delta(known, args));
+    return out;
+  }
 
   return {
     data(data) {
-      if (data === "[DONE]") return fin.finish();
+      if (data === "[DONE]") return fin.complete();
       const chunk = ctx.parseData(data);
       if (!chunk) return [];
       if (isObj(chunk.error)) return fin.fail(str(chunk.error.message) ?? "provider error");
@@ -37,29 +52,24 @@ export function openaiAdapter(ctx: Context): Adapter {
         const delta = obj(choice.delta);
         const content = str(delta.content);
         if (content) out.push({ type: "text-delta", text: content });
-
-        for (const call of arr(delta.tool_calls)) {
-          if (!isObj(call)) continue;
-          const index = num(call.index);
-          const fn = obj(call.function);
-          let id = idsByIndex.get(index);
-          if (id === undefined) {
-            id = str(call.id) ?? `call_${index}`;
-            idsByIndex.set(index, id);
-            out.push(...tools.start(id, str(fn.name) ?? ""));
-          }
-          const args = str(fn.arguments);
-          if (args !== undefined) out.push(...tools.delta(id, args));
+        const refusal = str(delta.refusal);
+        if (refusal) {
+          refused = true;
+          out.push({ type: "text-delta", text: refusal });
         }
+        for (const tc of arr(delta.tool_calls)) {
+          if (isObj(tc)) out.push(...call(String(num(tc.index)), str(tc.id), obj(tc.function)));
+        }
+        if (isObj(delta.function_call)) out.push(...call("legacy", "function_call", delta.function_call));
 
         const reason = str(choice.finish_reason);
         if (reason !== undefined) {
-          fin.reason = REASONS[reason] ?? "other";
+          fin.reason = refused && reason === "stop" ? "content-filter" : (REASONS[reason] ?? "other");
           out.push(...tools.endAll());
         }
       }
       return out;
     },
-    end: () => fin.finish(),
+    end: () => fin.eof(),
   };
 }

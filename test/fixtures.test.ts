@@ -56,30 +56,48 @@ const expected: Record<Provider, Record<"text" | "tool-call", NormalizedEvent[]>
   },
 };
 
-describe.each(PROVIDERS)("%s fixtures", (provider) => {
-  describe.each(["text", "tool-call"] as const)("%s", (name) => {
-    const body = fixture(provider, name);
+const extras: Array<[Provider, string, NormalizedEvent[]]> = [
+  ["anthropic", "server-tool", [
+    // server_tool_use and web_search_tool_result blocks are skipped; only the answer text surfaces.
+    { type: "text-delta", text: "It is cloudy in Budapest today." },
+    { type: "finish", reason: "stop", usage: { inputTokens: 2140, outputTokens: 45 } },
+  ]],
+  ["openai", "refusal", [
+    { type: "text-delta", text: "I'm sorry, I can't " },
+    { type: "text-delta", text: "help with that." },
+    { type: "finish", reason: "content-filter" },
+  ]],
+  ["openai", "legacy-function-call", [
+    { type: "tool-call-start", id: "function_call", name: "get_weather" },
+    { type: "tool-call-delta", id: "function_call", argsDelta: '{"city": "Buda' },
+    { type: "tool-call-delta", id: "function_call", argsDelta: 'pest"}' },
+    { type: "tool-call-end", id: "function_call", args: { city: "Budapest" } },
+    { type: "finish", reason: "tool-calls" },
+  ]],
+];
 
-    it("normalises to the expected events without warnings", () => {
-      const { warnings, options } = warningsOf();
-      expect(normalizeSse(provider, body, options)).toEqual(expected[provider][name]);
-      expect(warnings).toEqual([]);
-    });
+const cases: Array<[Provider, string, NormalizedEvent[]]> = [
+  ...PROVIDERS.flatMap((p) => (["text", "tool-call"] as const).map((n): [Provider, string, NormalizedEvent[]] => [p, n, expected[p][n]])),
+  ...extras,
+];
 
-    it("gives identical events however the byte stream is chunked", async () => {
-      for (const size of [1, 2, 3, 7, 64]) {
-        expect(await collect(provider, chunkBytes(body, size))).toEqual(expected[provider][name]);
-      }
-    });
+describe.each(cases)("%s/%s fixture", (provider, name, events) => {
+  const body = fixture(provider, name);
 
-    it("gives identical events with CRLF line endings", () => {
-      expect(normalizeSse(provider, body.replace(/\n/g, "\r\n"))).toEqual(expected[provider][name]);
-    });
+  it("normalises to the expected events without warnings, even in strict mode", () => {
+    const { warnings, options } = warningsOf();
+    expect(normalizeSse(provider, body, options)).toEqual(events);
+    expect(warnings).toEqual([]);
+    expect(normalizeSse(provider, body, { strict: true })).toEqual(events);
+  });
 
-    it("emits exactly one finish event, last", () => {
-      const events = normalizeSse(provider, body);
-      expect(events.filter((e) => e.type === "finish")).toHaveLength(1);
-      expect(events.at(-1)?.type).toBe("finish");
-    });
+  it("gives identical events however the byte stream is chunked", async () => {
+    for (const size of [1, 2, 3, 7, 64]) {
+      expect(await collect(provider, chunkBytes(body, size))).toEqual(events);
+    }
+  });
+
+  it("gives identical events with CRLF line endings", () => {
+    expect(normalizeSse(provider, body.replace(/\n/g, "\r\n"))).toEqual(events);
   });
 });

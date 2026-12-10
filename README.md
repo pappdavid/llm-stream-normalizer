@@ -6,7 +6,7 @@ A small TypeScript library and CLI that takes a streamed chat response with tool
 
 - OpenAI Chat Completions streaming (`stream: true`)
 - Anthropic Messages streaming (`stream: true`)
-- Google Gemini `streamGenerateContent?alt=sse`
+- Gemini Developer API `streamGenerateContent?alt=sse` (generativelanguage.googleapis.com, not Vertex AI)
 
 ```ts
 type NormalizedEvent =
@@ -20,9 +20,15 @@ type FinishReason = "stop" | "length" | "tool-calls" | "content-filter" | "error
 type Usage = { inputTokens: number; outputTokens: number };
 ```
 
-`error` on `finish` is a small addition to the base shape. It is only set when the provider sent an in-stream error or the stream ended without a finish signal.
+Guarantees: every stream ends with exactly one `finish`, and nothing is emitted or read after it. `tool-call-end` is only emitted when the provider actually closed the call. `error` on `finish` is a small addition to the base shape, set whenever `reason` is `"error"`.
 
-No runtime dependencies. Node 20 or newer, TypeScript strict.
+No runtime dependencies. TypeScript strict.
+
+## Node versions
+
+- `package.json` `engines` says Node 20.19 or newer, because that is the minimum of the locked Vite (pulled in by Vitest) used for development. The library code itself only needs `TextDecoder` and, for live mode, global `fetch`.
+- The CI workflow runs on Node 20.19.0, 22 and 24. It has not run yet because this repository has not been pushed anywhere. Locally everything was run on Node 24.16 only.
+- Node 20 is end-of-life. Prefer 22 or 24.
 
 ## Run it
 
@@ -49,61 +55,72 @@ Output (one JSON event per line):
 
 The CLI also reads stdin (`-` as the file name). `--strict` makes malformed chunks fail the run instead of being skipped with a warning on stderr.
 
+Exit codes: `0` success, `1` exception (for example `--strict` on bad input, or a missing file), `2` usage error or missing key/model (nothing is sent), `3` the stream finished with reason `"error"`. The finish line is still printed in that case.
+
 ### Library use
 
-```ts
-import { normalizeStream, normalizeSse, createNormalizer } from "llm-stream-normalizer";
+This is `examples/quickstart.mjs`, which CI runs after `npm run build` (`npm run example`). The bare package name resolves from inside the checkout through the `exports` field in `package.json`:
 
-// Any AsyncIterable<string | Uint8Array>, e.g. a fetch response body:
-for await (const event of normalizeStream("openai", response.body!, { onWarning: console.warn })) {
-  if (event.type === "text-delta") process.stdout.write(event.text);
+```js
+import { createReadStream } from "node:fs";
+import { normalizeStream } from "llm-stream-normalizer";
+
+const file = new URL("../fixtures/openai/tool-call.sse", import.meta.url);
+for await (const event of normalizeStream("openai", createReadStream(file), { onWarning: console.warn })) {
+  if (event.type === "tool-call-end") console.log("tool call:", event.id, event.args);
+  if (event.type === "finish") console.log("finish:", event.reason, event.usage);
 }
-
-normalizeSse("gemini", wholeSseBodyAsString);   // synchronous, returns NormalizedEvent[]
-const n = createNormalizer("anthropic");        // push-based: n.push(text), then n.end()
 ```
+
+From another project, use `npm pack` here and install the resulting tarball. The package is marked private and is not on npm.
+
+Other entry points: `normalizeSse(provider, wholeBody)` returns an array synchronously, and `createNormalizer(provider)` gives a push-based `{ push(text), end(), finished }`. A stream source must yield only strings or only `Uint8Array` chunks; mixing them throws a `TypeError`, because pending UTF-8 bytes and strings cannot be ordered safely.
 
 ### Optional live mode
 
 ```sh
-OPENAI_API_KEY=...    node dist/cli.js --live openai
-ANTHROPIC_API_KEY=... node dist/cli.js --live anthropic
-GEMINI_API_KEY=...    node dist/cli.js --live gemini --prompt "Weather in Vienna?" --model gemini-2.5-flash
+OPENAI_API_KEY=...    node dist/cli.js --live openai    --model <model-id>
+ANTHROPIC_API_KEY=... node dist/cli.js --live anthropic --model <model-id>
+GEMINI_API_KEY=...    node dist/cli.js --live gemini    --model <model-id> --prompt "Weather in Vienna?"
 ```
 
-It sends one streaming request with a single `get_weather` tool and prints the normalised events. If the matching key is not set, it exits without sending anything. The tests never call it; they only check the shape of the request it would build.
+It sends one streaming request with a single `get_weather` tool and prints the normalised events. There is no default model: model IDs get renamed and retired, so you pick a current one. Without the key or `--model` it exits with code 2 before sending anything. The tests drive this code path with a stub `fetch` only.
 
 ## What is real and what is not
 
-- **Fixtures are hand-written, not recorded from live traffic.** The six files in `fixtures/` were written by hand from the providers' public documentation of their streaming formats. They are realistic in structure but the IDs, token counts and text are made up. Each provider has one text-only response and one response with a single `get_weather` tool call.
-- For OpenAI and Anthropic the tool-call arguments arrive in several fragments, as their docs describe. Gemini's documented `streamGenerateContent` format delivers a `functionCall` with its `args` as a complete object in one chunk, so the Gemini tool fixture yields one `tool-call-delta`. I did not invent a chunked Gemini format.
-- **Tests are offline and deterministic.** They run the fixtures through the normaliser, including re-feeding each fixture split into 1, 2, 3, 7 and 64 byte pieces (cutting through lines and multi-byte UTF-8) and with CRLF line endings, and check malformed input handling and argument assembly.
-- **Live mode has not been run against the real APIs** as part of this demo. The request formats follow the public docs, but treat it as untested. The default model IDs in `src/live.ts` will go stale; use `--model`.
+- **Fixtures are hand-written, not recorded from live traffic.** The nine files in `fixtures/` were written by hand from the providers' public documentation of their streaming formats. They are realistic in structure but the IDs, token counts and text are made up. Each provider has one text-only response and one response with a single `get_weather` tool call. There are also an Anthropic web-search (server tool) stream, an OpenAI refusal and an OpenAI legacy `function_call` stream.
+- For OpenAI and Anthropic the tool-call arguments arrive in several fragments, as their docs describe. The Gemini Developer API delivers a `functionCall` with its `args` as a complete object in one chunk, so the Gemini tool fixture yields one `tool-call-delta`. Vertex AI can stream arguments (`partialArgs`, `willContinue`); that format is not supported and is rejected with a `finish` of reason `"error"` rather than guessed at.
+- **Tests are offline and deterministic.** They run each fixture in normal and strict mode, re-feed it split into 1, 2, 3, 7 and 64 byte pieces (cutting through lines and multi-byte UTF-8) and with CRLF line endings, and cover truncation, trailing data after `finish`, malformed input, argument assembly, finish reason mapping and the CLI (with fake stdin and a stub `fetch`).
+- **Live mode has not been run against the real APIs** as part of this demo. The request formats follow the public docs, but treat it as untested.
 
 ## Behaviour on bad input
 
-- A `data:` payload that is not valid JSON, or not a JSON object, is skipped and reported through `onWarning`. With `strict: true` a `NormalizeError` is thrown instead.
-- Valid JSON with unexpected fields or types is read defensively and ignored where it does not fit. Unknown Anthropic event types (and `ping`) are ignored without a warning, as Anthropic's docs ask clients to do.
-- If accumulated tool arguments are not valid JSON when the call closes, `tool-call-end` carries `args: null` plus a warning. A call with no argument text gets `args: {}`.
-- If the stream ends without a finish signal (no `[DONE]`, `message_stop` or `finishReason`), open tool calls are closed and `finish` has `reason: "error"`.
-- An in-stream provider error (OpenAI or Gemini `{"error": ...}`, Anthropic `event: error`) ends the stream with `finish` `reason: "error"` and the provider's message.
+- **A clean finish needs the provider's terminal marker.** For OpenAI that is `data: [DONE]`, for Anthropic `message_stop`. Gemini has no marker, so a candidate `finishReason` (or a prompt block) followed by end of input counts. If input ends before that, `finish` has reason `"error"` even if the model's stop reason already arrived, and a warning is reported.
+- **SSE framing follows the spec.** An event without its terminating blank line at end of input is discarded (with a warning), never dispatched. One leading BOM is stripped, the same way for string and byte input.
+- **Interrupted tool calls get no `tool-call-end`.** If the stream errors or ends before the provider closes a call (OpenAI `finish_reason`, Anthropic `content_block_stop`), the call is dropped and `finish` has reason `"error"`. A `tool-call-start` without a matching end therefore means the call is incomplete.
+- A `data:` payload that is not valid JSON, or not a JSON object, is skipped and reported through `onWarning`. With `strict: true` a `NormalizeError` is thrown instead. Truncation also throws in strict mode.
+- If a closed call's accumulated arguments are not valid JSON, `tool-call-end` carries `args: null` plus a warning. A closed call with no argument text gets `args: {}`.
+- Valid JSON with unexpected fields or types is read defensively. Unknown Anthropic event types and `ping` are ignored without a warning, as Anthropic's docs ask clients to do. Deltas for Anthropic blocks this library does not surface (thinking, `server_tool_use`, ...) are skipped silently; a delta for a block index that was never started is warned about.
+- An in-stream provider error (OpenAI or Gemini `{"error": ...}`, Anthropic `event: error`) ends the stream with `finish` reason `"error"` and the provider's message.
 
 ## Mapping notes
 
-| | OpenAI | Anthropic | Gemini |
+| | OpenAI | Anthropic | Gemini (Developer API) |
 |---|---|---|---|
-| finish signal | `finish_reason`, then `data: [DONE]` | `message_delta.stop_reason`, then `message_stop` | `finishReason` on the last chunk, end of stream |
-| `tool-calls` | `tool_calls` | `tool_use` | `STOP` when a `functionCall` was seen |
-| `length` | `length` | `max_tokens` | `MAX_TOKENS` |
-| `content-filter` | `content_filter` | `refusal` | `SAFETY`, `RECITATION`, `promptFeedback.blockReason`, ... |
+| terminal signal | `data: [DONE]` | `message_stop` | `finishReason`, then end of input |
+| `tool-calls` | `tool_calls`, legacy `function_call` | `tool_use` | `STOP` when a `functionCall` was seen |
+| `length` | `length` | `max_tokens`, `model_context_window_exceeded` | `MAX_TOKENS` |
+| `content-filter` | `content_filter`, or `stop` after refusal text | `refusal` | `SAFETY`, `RECITATION`, `IMAGE_*` filters, `promptFeedback.blockReason`, ... |
 | usage | final chunk with `stream_options.include_usage` | `message_start` input + `message_delta` output | last `usageMetadata` |
-| tool call id | `tool_calls[].id` | `tool_use.id` | `functionCall.id`, or generated `gemini_call_N` |
+| tool call id | `tool_calls[].id` (`function_call` for the legacy form) | `tool_use.id` | `functionCall.id`, or generated `gemini_call_N` |
+
+Unknown finish reasons map to `"other"`. OpenAI refusal text (`delta.refusal`) is emitted as `text-delta` so it is not lost.
 
 ## Limitations
 
-- Only the first choice (OpenAI) or candidate (Gemini) is normalised.
-- Anthropic thinking blocks, Gemini `thought` parts, citations, images and server-side tools are not surfaced.
-- Gemini's non-SSE mode (a streamed JSON array without `alt=sse`) is not supported.
+- Only choice index 0 (OpenAI) or candidate index 0 (Gemini, an omitted index counts as 0) is normalised. Other choices or candidates are ignored.
+- Anthropic thinking blocks, server tools and their results, Gemini `thought` parts, citations and images are not surfaced.
+- Gemini's non-SSE mode (a streamed JSON array without `alt=sse`) and Vertex AI streamed function-call arguments are not supported.
 - OpenAI's Responses API is a different event format and is not covered.
 - The original provider finish reason and extra usage fields (cached or reasoning tokens) are not passed through.
 - No retries, timeouts or cancellation in live mode.
@@ -111,13 +128,15 @@ It sends one streaming request with a single `get_weather` tool and prints the n
 ## Layout
 
 ```
-src/sse.ts                 incremental SSE parser
-src/shared.ts              warnings, tool-call accumulation, single finish event
-src/providers/*.ts         one small state machine per provider
-src/normalize.ts           public API (createNormalizer, normalizeSse, normalizeStream)
-src/cli.ts, src/live.ts    CLI and optional live mode
-fixtures/<provider>/*.sse  hand-written streams
-test/*.test.ts             Vitest suites
+src/sse.ts                     incremental SSE parser
+src/shared.ts                  warnings, tool-call accumulation, single finish event
+src/providers/*.ts             one small state machine per provider
+src/normalize.ts               public API (createNormalizer, normalizeSse, normalizeStream)
+src/run-cli.ts, src/cli.ts     testable CLI and its entry point
+src/live.ts                    optional live mode
+fixtures/<provider>/*.sse      hand-written streams
+examples/quickstart.mjs        the library example above
+test/*.test.ts                 Vitest suites
 ```
 
 ## License

@@ -1,0 +1,10 @@
+data: {"id":"chatcmpl-demo-legacy","object":"chat.completion.chunk","created":1765324803,"model":"gpt-4.1-mini","choices":[{"index":0,"delta":{"role":"assistant","content":null,"function_call":{"name":"get_weather","arguments":""}},"logprobs":null,"finish_reason":null}]}
+
+data: {"id":"chatcmpl-demo-legacy","object":"chat.completion.chunk","created":1765324803,"model":"gpt-4.1-mini","choices":[{"index":0,"delta":{"function_call":{"arguments":"{\"city\": \"Buda"}},"logprobs":null,"finish_reason":null}]}
+
+data: {"id":"chatcmpl-demo-legacy","object":"chat.completion.chunk","created":1765324803,"model":"gpt-4.1-mini","choices":[{"index":0,"delta":{"function_call":{"arguments":"pest\"}"}},"logprobs":null,"finish_reason":null}]}
+
+data: {"id":"chatcmpl-demo-legacy","object":"chat.completion.chunk","created":1765324803,"model":"gpt-4.1-mini","choices":[{"index":0,"delta":{},"logprobs":null,"finish_reason":"function_call"}]}
+
+data: [DONE]
+

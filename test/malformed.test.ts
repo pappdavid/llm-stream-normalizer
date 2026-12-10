@@ -44,26 +44,21 @@ describe("malformed chunk handling", () => {
     expect(warnings).toEqual([]);
   });
 
-  it("closes a truncated tool call with args null and finishes with reason error", () => {
-    const body = fixture("openai", "tool-call").split("\n\n").slice(0, 3).join("\n\n");
-    const { warnings, options } = warningsOf();
-    const events = normalizeSse("openai", body, options);
-    expect(events.slice(-2)).toEqual([
-      { type: "tool-call-end", id: "call_demo_weather_1", args: null },
-      { type: "finish", reason: "error", error: "stream ended without a finish signal" },
-    ]);
-    expect(warnings).toEqual([
-      expect.stringContaining("arguments are not valid JSON"),
-      "stream ended without a finish signal",
-    ]);
-  });
-
-  it("warns about argument fragments for a tool block that was never started", () => {
+  it("warns about argument fragments for a block that was never started", () => {
     const { warnings, options } = warningsOf();
     const body = 'event: content_block_delta\ndata: {"type":"content_block_delta","index":5,"delta":{"type":"input_json_delta","partial_json":"{}"}}\n\n' +
       'event: message_delta\ndata: {"type":"message_delta","delta":{"stop_reason":"end_turn"}}\n\nevent: message_stop\ndata: {"type":"message_stop"}\n\n';
     expect(normalizeSse("anthropic", body, options)).toEqual([{ type: "finish", reason: "stop" }]);
-    expect(warnings).toEqual([expect.stringContaining("not an open tool_use block")]);
+    expect(warnings).toEqual([expect.stringContaining("never started")]);
+  });
+
+  it("emits args null with a warning when a closed call has invalid JSON arguments", () => {
+    const { warnings, options } = warningsOf();
+    const body = fixture("openai", "tool-call").replace('sius\\"}', 'sius\\"');
+    const events = normalizeSse("openai", body, options);
+    expect(events).toContainEqual({ type: "tool-call-end", id: "call_demo_weather_1", args: null });
+    expect(events.at(-1)).toMatchObject({ type: "finish", reason: "tool-calls" });
+    expect(warnings).toEqual([expect.stringContaining("arguments are not valid JSON")]);
   });
 
   it.each([

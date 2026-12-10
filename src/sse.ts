@@ -6,32 +6,41 @@ export interface SseMessage {
 /**
  * Incremental Server-Sent Events parser (the subset of the WHATWG spec that
  * LLM APIs use). Chunks may split lines, CRLF pairs or events anywhere.
+ * One leading BOM is stripped. An event is only dispatched at its terminating blank line.
  */
 export class SseParser {
   private buffer = "";
   private dataLines: string[] = [];
   private event: string | undefined;
+  private started = false;
+  private skipLF = false;
 
   push(text: string): SseMessage[] {
-    this.buffer += text;
-    // A trailing "\r" might be the first half of "\r\n"; wait for the next chunk.
-    const holdBack = this.buffer.endsWith("\r") ? 1 : 0;
-    const ready = this.buffer.slice(0, this.buffer.length - holdBack);
-    const lines = ready.split(/\r\n|\r|\n/);
-    this.buffer = (lines.pop() ?? "") + this.buffer.slice(this.buffer.length - holdBack);
+    if (text === "") return [];
+    if (!this.started) {
+      this.started = true;
+      if (text.startsWith("\uFEFF")) text = text.slice(1);
+    }
+    // A chunk ending in "\r" already ended its line; skip the "\n" of a CRLF split across chunks.
+    if (this.skipLF && text.startsWith("\n")) text = text.slice(1);
+    this.skipLF = text.endsWith("\r");
+    const lines = (this.buffer + text).split(/\r\n|\r|\n/);
+    this.buffer = lines.pop() ?? "";
     const out: SseMessage[] = [];
     for (const line of lines) this.line(line, out);
     return out;
   }
 
-  /** Flush at end of input. Dispatches a final event even without a trailing blank line. */
-  end(): SseMessage[] {
-    const out: SseMessage[] = [];
-    const rest = this.buffer.replace(/\r$/, "");
+  /**
+   * End of input. Per the SSE spec an event without its terminating blank line is discarded,
+   * never dispatched. Returns true if such incomplete data was thrown away.
+   */
+  end(): boolean {
+    const incomplete = this.buffer !== "" || this.dataLines.length > 0;
     this.buffer = "";
-    if (rest) this.line(rest, out);
-    this.line("", out);
-    return out;
+    this.dataLines = [];
+    this.event = undefined;
+    return incomplete;
   }
 
   private line(line: string, out: SseMessage[]): void {

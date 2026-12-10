@@ -7,11 +7,16 @@ on:
 jobs:
   test:
     runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        # 20.19.0 is the lowest version claimed in package.json "engines" (Vite's minimum).
+        # Node 20 is end-of-life; 22 and 24 are the maintained LTS lines.
+        node-version: ["20.19.0", "22", "24"]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
-          node-version: 20
+          node-version: ${{ matrix.node-version }}
           cache: npm
       - run: npm ci
       - run: npm run typecheck
@@ -19,3 +24,5 @@ jobs:
       - run: npm run build
       - name: CLI smoke test on a recorded fixture
         run: node dist/cli.js openai fixtures/openai/tool-call.sse
+      - name: README quickstart example (package self-reference)
+        run: npm run example

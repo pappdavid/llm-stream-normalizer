@@ -77,39 +77,61 @@ export class ToolCalls {
   endAll(): NormalizedEvent[] {
     return [...this.open.keys()].flatMap((id) => this.end(id));
   }
+
+  /** Drop calls the provider never closed. They get no tool-call-end; the stream finishes with "error". */
+  abandon(): number {
+    const n = this.open.size;
+    this.open.clear();
+    return n;
+  }
 }
 
-/** Emits exactly one finish event (closing any open tool calls first). */
+/**
+ * Emits exactly one finish event. The model's stop reason (`reason`) is not enough on its own:
+ * a clean finish also needs the provider's terminal marker (`complete()`), and no tool call may
+ * still be open. Everything else finishes with reason "error".
+ */
 export class Finisher {
   private done = false;
   reason: FinishReason | undefined;
   usage: Usage | undefined;
-  error: string | undefined;
 
   constructor(
     private readonly ctx: Context,
     private readonly tools: ToolCalls,
+    private readonly marker: string,
   ) {}
 
-  finish(): NormalizedEvent[] {
-    if (this.done) return [];
-    this.done = true;
-    const out = this.tools.endAll();
-    if (this.reason === undefined) {
-      this.reason = "error";
-      this.error ??= "stream ended without a finish signal";
-      this.ctx.warn(this.error);
-    }
-    const event: NormalizedEvent = { type: "finish", reason: this.reason };
-    if (this.usage) event.usage = this.usage;
-    if (this.error !== undefined) event.error = this.error;
-    out.push(event);
-    return out;
+  /** The provider's terminal marker arrived. */
+  complete(): NormalizedEvent[] {
+    if (this.reason === undefined) return this.abort(`${this.marker} arrived without a stop reason`, true);
+    if (this.tools.abandon() > 0) return this.abort(`${this.marker} arrived with an unclosed tool call`, true);
+    return this.emit(this.reason, this.reason === "error" ? "the provider's finish reason indicates an error" : undefined);
   }
 
+  /** Input ended before the terminal marker. */
+  eof(): NormalizedEvent[] {
+    return this.done ? [] : this.abort(`stream ended before ${this.marker}`, true);
+  }
+
+  /** The provider reported an error inside the stream. */
   fail(message: string): NormalizedEvent[] {
-    this.reason = "error";
-    this.error = message;
-    return this.finish();
+    return this.abort(message, false);
+  }
+
+  private abort(message: string, warn: boolean): NormalizedEvent[] {
+    if (this.done) return [];
+    if (warn) this.ctx.warn(message);
+    this.tools.abandon();
+    return this.emit("error", message);
+  }
+
+  private emit(reason: FinishReason, error: string | undefined): NormalizedEvent[] {
+    if (this.done) return [];
+    this.done = true;
+    const event: NormalizedEvent = { type: "finish", reason };
+    if (this.usage) event.usage = this.usage;
+    if (error !== undefined) event.error = error;
+    return [event];
   }
 }

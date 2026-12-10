@@ -1,10 +1,11 @@
 import { Finisher, ToolCalls, num, obj, str, type Context } from "../shared.js";
-import type { Adapter, FinishReason, NormalizedEvent } from "../types.js";
+import type { Adapter, FinishReason } from "../types.js";
 
 const REASONS: Record<string, FinishReason> = {
   end_turn: "stop",
   stop_sequence: "stop",
   max_tokens: "length",
+  model_context_window_exceeded: "length",
   tool_use: "tool-calls",
   refusal: "content-filter",
 };
@@ -13,15 +14,21 @@ const REASONS: Record<string, FinishReason> = {
  * Anthropic Messages streaming (`stream: true`).
  * Event flow: message_start, then per content block content_block_start /
  * content_block_delta* / content_block_stop, then message_delta (stop_reason, usage)
- * and message_stop. `ping` and unknown event types are ignored, as the docs recommend.
- * Thinking blocks are not surfaced.
+ * and message_stop, which is required for a clean finish. Only `text` and client `tool_use`
+ * blocks are surfaced; deltas of other known blocks (thinking, server_tool_use, ...) are
+ * skipped silently. `ping` and unknown event types are ignored, as the docs recommend.
  */
 export function anthropicAdapter(ctx: Context): Adapter {
   const tools = new ToolCalls(ctx);
-  const fin = new Finisher(ctx, tools);
-  const toolIdByBlock = new Map<number, string>();
+  const fin = new Finisher(ctx, tools, "message_stop");
+  /** Open blocks by index: the client tool id, or null for any other block type. */
+  const blocks = new Map<number, string | null>();
   let inputTokens: number | undefined;
   let outputTokens = 0;
+
+  const syncUsage = () => {
+    if (inputTokens !== undefined) fin.usage = { inputTokens, outputTokens };
+  };
 
   return {
     data(data) {
@@ -34,39 +41,38 @@ export function anthropicAdapter(ctx: Context): Adapter {
           const usage = obj(obj(msg.message).usage);
           inputTokens = num(usage.input_tokens);
           outputTokens = num(usage.output_tokens);
+          syncUsage();
           return [];
         }
         case "content_block_start": {
           const block = obj(msg.content_block);
           if (block.type === "tool_use") {
             const id = str(block.id) ?? `toolu_${index}`;
-            toolIdByBlock.set(index, id);
+            blocks.set(index, id);
             return tools.start(id, str(block.name) ?? "");
           }
+          blocks.set(index, null);
           const text = block.type === "text" ? str(block.text) : undefined;
           return text ? [{ type: "text-delta", text }] : [];
         }
         case "content_block_delta": {
           const delta = obj(msg.delta);
+          if (!blocks.has(index)) {
+            ctx.warn(`content_block_delta for block ${index}, which was never started`);
+            return [];
+          }
+          const toolId = blocks.get(index);
           if (delta.type === "text_delta") {
             const text = str(delta.text);
             return text ? [{ type: "text-delta", text }] : [];
           }
-          if (delta.type === "input_json_delta") {
-            const id = toolIdByBlock.get(index);
-            if (id === undefined) {
-              ctx.warn(`input_json_delta for block ${index}, which is not an open tool_use block`);
-              return [];
-            }
-            return tools.delta(id, str(delta.partial_json) ?? "");
-          }
+          if (delta.type === "input_json_delta" && toolId) return tools.delta(toolId, str(delta.partial_json) ?? "");
           return [];
         }
         case "content_block_stop": {
-          const id = toolIdByBlock.get(index);
-          if (id === undefined) return [];
-          toolIdByBlock.delete(index);
-          return tools.end(id);
+          const toolId = blocks.get(index);
+          blocks.delete(index);
+          return toolId ? tools.end(toolId) : [];
         }
         case "message_delta": {
           const reason = str(obj(msg.delta).stop_reason);
@@ -74,10 +80,11 @@ export function anthropicAdapter(ctx: Context): Adapter {
           const usage = obj(msg.usage);
           if (typeof usage.output_tokens === "number") outputTokens = usage.output_tokens;
           if (typeof usage.input_tokens === "number") inputTokens = usage.input_tokens;
+          syncUsage();
           return [];
         }
         case "message_stop":
-          return finishWithUsage();
+          return fin.complete();
         case "error": {
           const error = obj(msg.error);
           return fin.fail(str(error.message) ?? str(error.type) ?? "provider error");
@@ -86,11 +93,6 @@ export function anthropicAdapter(ctx: Context): Adapter {
           return [];
       }
     },
-    end: () => finishWithUsage(),
+    end: () => fin.eof(),
   };
-
-  function finishWithUsage(): NormalizedEvent[] {
-    if (inputTokens !== undefined) fin.usage = { inputTokens, outputTokens };
-    return fin.finish();
-  }
 }
