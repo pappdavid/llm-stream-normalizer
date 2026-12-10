@@ -14,11 +14,11 @@ describe("malformed chunk handling", () => {
     ["openai", 2, "data: {\"choices\":[{\"index\":0,"],
     ["anthropic", 4, "event: content_block_delta\ndata: {not json"],
     ["gemini", 1, "data: [1, 2, 3]"],
-  ] as const)("%s: skips a malformed chunk, warns, and keeps going", (provider, at, bad) => {
-    const clean = normalizeSse(provider, fixture(provider, "tool-call"));
+  ] as const)("%s: skips a malformed chunk but cannot certify tool completion", (provider, at, bad) => {
     const { warnings, options } = warningsOf();
     const events = normalizeSse(provider, inject(fixture(provider, "tool-call"), at, bad), options);
-    expect(events).toEqual(clean);
+    expect(events.filter((event) => event.type === "tool-call-end")).toEqual([]);
+    expect(events.at(-1)).toMatchObject({ reason: "error" });
     expect(warnings).toHaveLength(1);
     expect(warnings[0]).toMatch(/^(malformed JSON chunk|chunk is not a JSON object): /);
   });

@@ -24,11 +24,32 @@ const preview = (s: string): string => JSON.stringify(s.length > 80 ? `${s.slice
 
 /** Shared per-stream context: warning policy and JSON decoding. */
 export class Context {
+  damagedData = false;
+
   constructor(private readonly options: NormalizeOptions) {}
 
   warn(message: string): void {
     if (this.options.strict) throw new NormalizeError(message);
     this.options.onWarning?.(message);
+  }
+
+  damage(message: string): void {
+    this.damagedData = true;
+    this.warn(message);
+  }
+
+  object(value: unknown, field: string): Obj {
+    if (value === undefined) return {};
+    if (isObj(value)) return value;
+    this.damage(`${field} must be an object`);
+    return {};
+  }
+
+  array(value: unknown, field: string): unknown[] {
+    if (value === undefined) return [];
+    if (Array.isArray(value)) return value;
+    this.damage(`${field} must be an array`);
+    return [];
   }
 
   /** Parse one SSE data payload; returns undefined (after warning) if it is not a JSON object. */
@@ -37,10 +58,12 @@ export class Context {
     try {
       value = JSON.parse(data);
     } catch {
+      this.damagedData = true;
       this.warn(`malformed JSON chunk: ${preview(data)}`);
       return undefined;
     }
     if (isObj(value)) return value;
+    this.damagedData = true;
     this.warn(`chunk is not a JSON object: ${preview(data)}`);
     return undefined;
   }
@@ -48,33 +71,55 @@ export class Context {
 
 /**
  * Tracks tool calls: open (receiving argument fragments), closed by the provider (waiting for the
- * response's finish reason), and reported. Arguments must be a JSON object.
+ * response's terminal marker), and reported. Arguments must be a JSON object.
  */
 export class ToolCalls {
   private readonly open = new Map<string, string>();
   private readonly closed = new Map<string, string>();
+  private readonly names = new Map<string, string>();
   count = 0;
 
   constructor(private readonly ctx: Context) {}
 
-  start(id: string, name: string): NormalizedEvent[] {
+  generatedId(base: string): string {
+    let id = base;
+    for (let suffix = 1; this.names.has(id); suffix++) id = `${base}_${suffix}`;
+    return id;
+  }
+
+  start(id: string, name: string): NormalizedEvent[] | undefined {
+    if (this.names.has(id)) {
+      this.ctx.warn(`duplicate tool call id ${id}`);
+      return undefined;
+    }
     this.open.set(id, "");
+    this.names.set(id, "");
     this.count++;
-    return [{ type: "tool-call-start", id, name }];
+    return this.setName(id, name);
+  }
+
+  setName(id: string, name: string): NormalizedEvent[] {
+    if (!name.trim() || this.names.get(id)) return [];
+    this.names.set(id, name);
+    const raw = this.open.get(id);
+    return [
+      { type: "tool-call-start", id, name },
+      ...(raw ? [{ type: "tool-call-delta" as const, id, argsDelta: raw }] : []),
+    ];
   }
 
   delta(id: string, argsDelta: string): NormalizedEvent[] {
     const sofar = this.open.get(id);
     if (sofar === undefined) {
-      this.ctx.warn(`argument fragment for unknown tool call ${id}`);
+      this.ctx.damage(`argument fragment for unknown tool call ${id}`);
       return [];
     }
     if (argsDelta === "") return [];
     this.open.set(id, sofar + argsDelta);
-    return [{ type: "tool-call-delta", id, argsDelta }];
+    return this.names.get(id) ? [{ type: "tool-call-delta", id, argsDelta }] : [];
   }
 
-  /** The provider closed this call; it is reported once the finish reason is known (see settle). */
+  /** The provider closed this call; it is reported at successful response completion. */
   close(id: string): void {
     const raw = this.open.get(id);
     if (raw === undefined) return;
@@ -86,8 +131,12 @@ export class ToolCalls {
     for (const id of [...this.open.keys()]) this.close(id);
   }
 
+  hasOpen(): boolean {
+    return this.open.size > 0;
+  }
+
   /**
-   * The response's finish reason is known. On "stop" or "tool-calls" the closed calls are reported.
+   * At the terminal marker, "stop" or "tool-calls" reports the closed calls.
    * On anything else (e.g. "length") every pending call is dropped, since its arguments may be cut off.
    */
   settle(reason: FinishReason): NormalizedEvent[] {
@@ -95,17 +144,21 @@ export class ToolCalls {
       this.abandon();
       return [];
     }
-    const out = [...this.closed].map(([id, raw]) => this.report(id, raw));
+    const out = [...this.closed].flatMap(([id, raw]) => {
+      if (!this.names.get(id)) {
+        this.ctx.warn(`tool call ${id} is missing a function name`);
+        return [];
+      }
+      return [this.report(id, raw)];
+    });
     this.closed.clear();
     return out;
   }
 
-  /** Drop every pending call. Dropped calls never get a tool-call-end. Returns how many were dropped. */
-  abandon(): number {
-    const n = this.open.size + this.closed.size;
+  /** Drop every pending call. Dropped calls never get a tool-call-end. */
+  abandon(): void {
     this.open.clear();
     this.closed.clear();
-    return n;
   }
 
   /** No fragments at all means no arguments ({}). Anything else must parse to a JSON object. */
@@ -131,7 +184,17 @@ export class ToolCalls {
  */
 export class Finisher {
   private done = false;
-  reason: FinishReason | undefined;
+  private stopReason: FinishReason | undefined;
+
+  get reason(): FinishReason | undefined {
+    return this.stopReason;
+  }
+
+  set reason(reason: FinishReason | undefined) {
+    // An unsuccessful stop cannot later become successful and revive truncated calls.
+    if (this.stopReason !== undefined && !COMPLETED.has(this.stopReason)) return;
+    this.stopReason = reason;
+  }
   usage: Usage | undefined;
   /** Provider-supplied explanation, used when the finish reason maps to "error". */
   message: string | undefined;
@@ -144,10 +207,17 @@ export class Finisher {
 
   /** The provider's terminal marker arrived. */
   complete(): NormalizedEvent[] {
+    if (this.tools.count > 0 && this.ctx.damagedData) {
+      return this.abort("cannot complete tool calls after a damaged data payload", false);
+    }
     if (this.reason === undefined) return this.abort(`${this.marker} arrived without a stop reason`, true);
-    if (this.tools.abandon() > 0) return this.abort(`${this.marker} arrived with an unclosed tool call`, true);
-    if (this.reason !== "error") return this.emit(this.reason, undefined);
-    return this.emit("error", this.message ?? "the provider's finish reason indicates an error");
+    if (COMPLETED.has(this.reason) && this.tools.hasOpen()) {
+      return this.abort(`${this.marker} arrived with an unclosed tool call`, true);
+    }
+    const ends = this.tools.settle(this.reason);
+    return [...ends, ...this.emit(this.reason, this.reason === "error"
+      ? this.message ?? "the provider's finish reason indicates an error"
+      : undefined)];
   }
 
   /** Input ended before the terminal marker. */

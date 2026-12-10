@@ -21,18 +21,21 @@ const input = $('input');
 const output = $('output');
 let timer;
 let eventCount = 0;
+let finishReason;
 
-function stop(message = 'Stopped · run again to restart') {
+function stop(message = 'Stopped · run again to restart', state = 'ready') {
   clearTimeout(timer);
   $('run').disabled = false;
   $('stop').disabled = true;
   $('status').textContent = message;
+  $('status').dataset.state = state;
 }
 
 function reset() {
   stop('Ready · run to normalize');
   output.textContent = '';
   eventCount = 0;
+  finishReason = undefined;
   $('count').textContent = '0 events';
   $('warnings').hidden = true;
   $('warning-text').textContent = '';
@@ -49,7 +52,10 @@ function append(events) {
   if (!events.length) return;
   output.append(document.createTextNode(events.map((event) => JSON.stringify(event)).join('\n') + '\n'));
   eventCount += events.length;
-  $('count').textContent = `${eventCount} events`;
+  for (const event of events) {
+    if (event.type === 'finish') finishReason = event.reason;
+  }
+  $('count').textContent = `${eventCount} ${eventCount === 1 ? 'event' : 'events'}`;
   output.scrollTop = output.scrollHeight;
 }
 
@@ -68,10 +74,11 @@ function run() {
     $('warning-text').append(document.createTextNode(message + '\n'));
   } };
   function complete() {
-    stop('Complete · ' + eventCount + ' events');
+    const failed = finishReason === 'error';
+    stop(`${failed ? 'Failed' : 'Complete'} · ${$('count').textContent}`, failed ? 'error' : 'complete');
   }
   function failed(error) {
-    stop('Could not normalize input');
+    stop('Could not normalize input', 'error');
     $('warnings').hidden = false;
     $('warning-text').append(document.createTextNode(String(error)));
   }
@@ -125,3 +132,18 @@ provider.dispatchEvent(new Event('change'));
 $('animate').checked = false;
 run();
 $('animate').checked = !matchMedia('(prefers-reduced-motion: reduce)').matches;
+
+addEventListener('pageshow', () => {
+  // Form values are restored after pageshow without firing input or change events.
+  setTimeout(() => {
+    const selected = sample.value;
+    sample.replaceChildren(...samples[provider.value].map(([label], index) => new Option(label, index)));
+    sample.value = samples[provider.value][Number(selected)] ? selected : '0';
+    const fixture = samples[provider.value][Number(sample.value)][1].replace(/\r\n?/g, '\n');
+    $('source').textContent = input.value === fixture ? 'Synthetic fixture' : 'Custom input';
+    const animate = $('animate').checked;
+    $('animate').checked = false;
+    run();
+    $('animate').checked = animate;
+  }, 0);
+});

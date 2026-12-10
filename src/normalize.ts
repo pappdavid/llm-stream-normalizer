@@ -24,8 +24,8 @@ export interface Normalizer {
 
 /** Synchronous, push-based normaliser for one provider stream. Emits exactly one finish event, last. */
 export function createNormalizer(provider: Provider, options: NormalizeOptions = {}): Normalizer {
+  if (!Object.hasOwn(ADAPTERS, provider)) throw new TypeError(`unknown provider: ${String(provider)}`);
   const factory = ADAPTERS[provider];
-  if (!factory) throw new TypeError(`unknown provider: ${String(provider)}`);
   const ctx = new Context(options);
   const adapter = factory(ctx);
   const sse = new SseParser();
@@ -51,7 +51,10 @@ export function createNormalizer(provider: Provider, options: NormalizeOptions =
     push: (text) => (finished ? [] : take(sse.push(text).map((m) => () => adapter.data(m.data, m.event)))),
     end: () => {
       if (finished) return [];
-      if (sse.end()) ctx.warn("discarded an incomplete SSE event at end of input");
+      if (sse.end()) {
+        ctx.damagedData = true;
+        ctx.warn("discarded an incomplete SSE event at end of input");
+      }
       return take([() => adapter.end()]);
     },
     fail: (message) => (finished ? [] : take([() => adapter.fail(message)])),
@@ -104,7 +107,13 @@ export async function* normalizeStream(
       if (n.finished) return;
     }
   } finally {
-    if (!exhausted) await it.return?.();
+    if (!exhausted) {
+      try {
+        await it.return?.();
+      } catch {
+        // Cleanup must not replace a finish event or the primary validation error.
+      }
+    }
   }
   yield* n.push(decoder.decode());
   yield* n.end();

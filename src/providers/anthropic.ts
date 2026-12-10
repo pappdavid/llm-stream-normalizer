@@ -17,8 +17,7 @@ const REASONS: Record<string, FinishReason> = {
  * and message_stop, which is required for a clean finish. Only `text` and client `tool_use`
  * blocks are surfaced; deltas of other known blocks (thinking, server_tool_use, ...) are
  * skipped silently. `ping` and unknown event types are ignored, as the docs recommend.
- * A tool_use block closed by content_block_stop is only reported once message_delta brings a
- * `tool_use` / `end_turn` style stop reason; on `max_tokens` etc. it is dropped as possibly cut off.
+ * A closed tool_use block is only reported at message_stop with a successful stop reason.
  * Block events with an invalid `index` are skipped with a warning.
  */
 export function anthropicAdapter(ctx: Context): Adapter {
@@ -37,14 +36,19 @@ export function anthropicAdapter(ctx: Context): Adapter {
     data(data) {
       const msg = ctx.parseData(data);
       if (!msg) return [];
+      const type = str(msg.type);
+      if (type === undefined) {
+        ctx.warn("Anthropic event type must be a string");
+        return [];
+      }
       const blockIndex = index(msg.index);
-      if (String(msg.type).startsWith("content_block_") && blockIndex === undefined) {
-        ctx.warn(`skipped ${String(msg.type)} with invalid index ${JSON.stringify(msg.index)}`);
+      if (type.startsWith("content_block_") && blockIndex === undefined) {
+        ctx.damage(`skipped ${type} with invalid index ${JSON.stringify(msg.index)}`);
         return [];
       }
       const i = blockIndex ?? -1;
 
-      switch (msg.type) {
+      switch (type) {
         case "message_start": {
           const usage = obj(obj(msg.message).usage);
           inputTokens = num(usage.input_tokens);
@@ -53,20 +57,22 @@ export function anthropicAdapter(ctx: Context): Adapter {
           return [];
         }
         case "content_block_start": {
-          const block = obj(msg.content_block);
+          const block = ctx.object(msg.content_block, "Anthropic content_block");
           if (block.type === "tool_use") {
-            const id = str(block.id) ?? `toolu_${i}`;
+            const id = str(block.id) ?? tools.generatedId(`toolu_${i}`);
+            const started = tools.start(id, str(block.name) ?? "");
+            if (!started) return fin.fail(`duplicate tool call id ${id}`);
             blocks.set(i, id);
-            return tools.start(id, str(block.name) ?? "");
+            return started;
           }
           blocks.set(i, null);
           const text = block.type === "text" ? str(block.text) : undefined;
           return text ? [{ type: "text-delta", text }] : [];
         }
         case "content_block_delta": {
-          const delta = obj(msg.delta);
+          const delta = ctx.object(msg.delta, "Anthropic block delta");
           if (!blocks.has(i)) {
-            ctx.warn(`content_block_delta for block ${i}, which was never started`);
+            ctx.damage(`content_block_delta for block ${i}, which was never started`);
             return [];
           }
           const toolId = blocks.get(i);
@@ -74,7 +80,14 @@ export function anthropicAdapter(ctx: Context): Adapter {
             const text = str(delta.text);
             return text ? [{ type: "text-delta", text }] : [];
           }
-          if (delta.type === "input_json_delta" && toolId) return tools.delta(toolId, str(delta.partial_json) ?? "");
+          if (delta.type === "input_json_delta" && toolId) {
+            if (typeof delta.partial_json !== "string") {
+              const message = "Anthropic partial_json must be a string";
+              ctx.warn(message);
+              return fin.fail(message);
+            }
+            return tools.delta(toolId, delta.partial_json);
+          }
           return [];
         }
         case "content_block_stop": {
@@ -85,12 +98,12 @@ export function anthropicAdapter(ctx: Context): Adapter {
         }
         case "message_delta": {
           const reason = str(obj(msg.delta).stop_reason);
-          const out = reason === undefined ? [] : tools.settle((fin.reason = mapReason(REASONS, reason)));
+          if (reason !== undefined) fin.reason = mapReason(REASONS, reason);
           const usage = obj(msg.usage);
           if (typeof usage.output_tokens === "number") outputTokens = usage.output_tokens;
           if (typeof usage.input_tokens === "number") inputTokens = usage.input_tokens;
           syncUsage();
-          return out;
+          return [];
         }
         case "message_stop":
           return fin.complete();

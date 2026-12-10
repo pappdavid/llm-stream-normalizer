@@ -17,7 +17,7 @@
     </header>
     <h1>Three providers.<br>One event stream.</h1>
     <p class="intro">OpenAI, Anthropic and Gemini stream responses in different formats. This demo runs the real <strong>llm-stream-normalizer</strong> library in your browser to turn raw server-sent events (SSE) into consistent text, tool-call and finish events.</p>
-    <p class="note">Synthetic inputs, real normalization. All nine samples are hand-written fixtures, not live API traffic. No API keys or requests; pasted input stays in your browser. Works offline after loading.</p>
+    <p class="note">Synthetic inputs, real normalization. All nine samples are hand-written fixtures, not live API traffic. Function tools with whole names only; custom OpenAI tools, late IDs and changed names are rejected. No API keys or requests; pasted input stays in your browser. Works offline after loading.</p>
 
     <section class="controls" aria-label="Stream controls">
       <div class="field"><label for="provider">Provider</label><select id="provider"><option value="openai">OpenAI</option><option value="anthropic">Anthropic</option><option value="gemini">Gemini</option></select></div>

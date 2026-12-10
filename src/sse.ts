@@ -43,7 +43,8 @@ export class SseParser {
    * never dispatched. Returns true if such incomplete data was thrown away.
    */
   end(): boolean {
-    const incomplete = this.partial.length > 0 || this.dataLines.length > 0;
+    const trailingField = this.partial.join("").split(":", 1)[0];
+    const incomplete = trailingField === "data" || this.dataLines.length > 0;
     this.partial = [];
     this.dataLines = [];
     this.event = undefined;

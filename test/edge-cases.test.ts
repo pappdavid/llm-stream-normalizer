@@ -74,15 +74,15 @@ describe("gemini streamed function-call arguments (Vertex AI) are rejected", () 
 });
 
 describe("routing indexes are validated, never coerced", () => {
-  it("openai: a tool fragment with a string index cannot alter tool 0 (warns, throws in strict)", () => {
+  it("openai: an invalid tool index prevents completing tools (warns, throws in strict)", () => {
     const bad = 'data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":"0","function":{"arguments":"GARBAGE"}}]}}]}';
     const fs = fixture("openai", "tool-call").split("\n\n");
     fs.splice(3, 0, bad);
     const body = fs.join("\n\n");
     const { warnings, options } = warningsOf();
-    expect(normalizeSse("openai", body, options)).toContainEqual({
-      type: "tool-call-end", id: "call_demo_weather_1", args: { city: "Budapest", unit: "celsius" },
-    });
+    const events = normalizeSse("openai", body, options);
+    expect(events.some((event) => event.type === "tool-call-end")).toBe(false);
+    expect(events.at(-1)).toMatchObject({ reason: "error" });
     expect(warnings).toEqual([expect.stringContaining('invalid index "0"')]);
     expect(() => normalizeSse("openai", body, { strict: true })).toThrow("invalid index");
   });
@@ -104,13 +104,14 @@ describe("routing indexes are validated, never coerced", () => {
     expect(warnings).toEqual([expect.stringContaining("invalid index")]);
   });
 
-  it("anthropic: a block event with an invalid index is skipped", () => {
+  it("anthropic: an invalid block index prevents completing tools", () => {
     const fs = fixture("anthropic", "tool-call").split("\n\n");
     const at = fs.findIndex((f) => f.includes('"partial_json":"\\"Budapest\\""'));
     fs.splice(at, 0, 'event: content_block_delta\ndata: {"type":"content_block_delta","index":"1","delta":{"type":"input_json_delta","partial_json":"GARBAGE"}}');
     const { warnings, options } = warningsOf();
     const events = normalizeSse("anthropic", fs.join("\n\n"), options);
-    expect(events).toContainEqual({ type: "tool-call-end", id: "toolu_demo_weather_1", args: { city: "Budapest", unit: "celsius" } });
+    expect(events.some((event) => event.type === "tool-call-end")).toBe(false);
+    expect(events.at(-1)).toMatchObject({ reason: "error" });
     expect(warnings).toEqual([expect.stringContaining("invalid index")]);
   });
 });

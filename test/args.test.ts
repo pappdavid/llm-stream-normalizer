@@ -48,7 +48,8 @@ describe("tool-call argument assembly", () => {
       `event: content_block_start\ndata: {"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"t1","name":"now","input":{}}}\n\n` +
       anthropicArgsChunk("") +
       `event: content_block_stop\ndata: {"type":"content_block_stop","index":0}\n\n` +
-      `event: message_delta\ndata: {"type":"message_delta","delta":{"stop_reason":"tool_use"}}\n\n`;
+      `event: message_delta\ndata: {"type":"message_delta","delta":{"stop_reason":"tool_use"}}\n\n` +
+      `event: message_stop\ndata: {"type":"message_stop"}\n\n`;
     expect(ends(normalizeSse("anthropic", body))).toEqual([{ type: "tool-call-end", id: "t1", args: {} }]);
   });
 });

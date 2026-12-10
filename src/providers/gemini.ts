@@ -54,16 +54,18 @@ export function geminiAdapter(ctx: Context): Adapter {
       const out: NormalizedEvent[] = [];
       const candidate = obj(arr(chunk.candidates).find((c) => isObj(c) && candidateIndex(c.index) === 0));
       for (const part of arr(obj(candidate.content).parts)) {
-        if (!isObj(part)) continue;
+        if (!isObj(part) || part.thought === true) continue;
         const text = str(part.text);
-        if (text && part.thought !== true) out.push({ type: "text-delta", text });
+        if (text) out.push({ type: "text-delta", text });
         if (isObj(part.functionCall)) {
           const call = part.functionCall;
           if ("partialArgs" in call || "willContinue" in call) {
             return [...out, ...fin.fail("streamed function call arguments (partialArgs/willContinue) are not supported")];
           }
-          const id = str(call.id) ?? `gemini_call_${tools.count}`;
-          out.push(...tools.start(id, str(call.name) ?? ""));
+          const id = str(call.id) ?? tools.generatedId(`gemini_call_${tools.count}`);
+          const started = tools.start(id, str(call.name) ?? "");
+          if (!started) return [...out, ...fin.fail(`duplicate tool call id ${id}`)];
+          out.push(...started);
           if (call.args !== undefined) out.push(...tools.delta(id, JSON.stringify(call.args)));
           tools.close(id); // reported at end of input, once the final finish reason is known
         }
@@ -78,7 +80,7 @@ export function geminiAdapter(ctx: Context): Adapter {
     end() {
       if (fin.reason === undefined) return fin.eof();
       if (fin.reason === "stop" && tools.count > 0) fin.reason = "tool-calls";
-      return [...tools.settle(fin.reason), ...fin.complete()];
+      return fin.complete();
     },
   };
 }
