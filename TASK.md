@@ -1,0 +1,5 @@
+Build "llm-stream-normalizer": a TypeScript library + tiny CLI that normalises streamed chat responses with tool calls from three providers (OpenAI Chat Completions streaming, Anthropic Messages streaming, Google Gemini streamGenerateContent) into ONE event shape: {type:"text-delta",text} | {type:"tool-call-start",id,name} | {type:"tool-call-delta",id,argsDelta} | {type:"tool-call-end",id,args(parsed JSON)} | {type:"finish",reason,usage?}.
+- Recorded SSE/JSON stream fixtures for each provider (hand-written from the providers' public documented formats; say so in README), including one text-only response and one with a single tool call whose arguments arrive in several chunks.
+- Vitest tests: each fixture normalises to the expected events; malformed chunk handling; args JSON assembled correctly.
+- Optional live mode (`--live openai|anthropic|gemini`) that only runs when the matching API key env var is set; never in tests.
+- Node 20, TypeScript strict, ESLint optional. GitHub Actions: npm ci, typecheck, test.

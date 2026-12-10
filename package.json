@@ -1,0 +1,31 @@
+{
+  "name": "llm-stream-normalizer",
+  "version": "0.1.0",
+  "description": "Normalise streamed chat responses with tool calls from OpenAI, Anthropic and Gemini into one event shape.",
+  "license": "MIT",
+  "author": "David Papp",
+  "private": true,
+  "type": "module",
+  "main": "dist/index.js",
+  "types": "dist/index.d.ts",
+  "bin": {
+    "llm-stream-normalizer": "dist/cli.js"
+  },
+  "files": [
+    "dist"
+  ],
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "cli": "node dist/cli.js"
+  },
+  "devDependencies": {
+    "@types/node": "20.19.43",
+    "typescript": "5.9.3",
+    "vitest": "4.1.12"
+  }
+}
