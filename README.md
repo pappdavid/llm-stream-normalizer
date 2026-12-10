@@ -20,14 +20,19 @@ type FinishReason = "stop" | "length" | "tool-calls" | "content-filter" | "error
 type Usage = { inputTokens: number; outputTokens: number };
 ```
 
-Guarantees: every stream ends with exactly one `finish`, and nothing is emitted or read after it. `tool-call-end` is only emitted when the provider actually closed the call. `error` on `finish` is a small addition to the base shape, set whenever `reason` is `"error"`.
+Guarantees, precisely:
+
+- **One `finish`, last.** `normalizeSse` and `normalizeStream` emit exactly one `finish` as the last event, unless the library throws. It throws only for its own validation: a `NormalizeError` in strict mode, a `TypeError` for a source that mixes strings and bytes, or a `TypeError` for an unknown provider name. An exception thrown by your own `onWarning` callback also propagates. If the source itself throws (for example a dropped connection), that is not rethrown; the stream ends with `finish` reason `"error"` and `error: "source failed: ..."`. With `createNormalizer` the `finish` arrives at the latest when you call `end()` or `fail(message)`. Nothing is emitted, and `normalizeStream` reads nothing more, after `finish`.
+- **`tool-call-end` means a complete call.** It is only emitted when the provider closed the call and the response finished with `"stop"` or `"tool-calls"`. On `"length"`, `"content-filter"`, `"error"` or `"other"`, pending calls are dropped without a `tool-call-end`, because their arguments may be cut off. Each `tool-call-end` has `args` set to a JSON object, or `null` (with a warning) if the arguments were not a valid JSON object.
+- `error` on `finish` is a small addition to the base shape, set whenever `reason` is `"error"`.
 
 No runtime dependencies. TypeScript strict.
 
 ## Node versions
 
-- `package.json` `engines` says Node 20.19 or newer, because that is the minimum of the locked Vite (pulled in by Vitest) used for development. The library code itself only needs `TextDecoder` and, for live mode, global `fetch`.
-- The CI workflow runs on Node 20.19.0, 22 and 24. It has not run yet because this repository has not been pushed anywhere. Locally everything was run on Node 24.16 only.
+- **Development** (`npm ci`, tests, build): `^20.19.0 || ^22.12.0 || >=24.0.0`. This is the intersection of the engine ranges of the locked Vite (and its bundler rolldown) and Vitest, and it is what `package.json` `engines` says. Node 21, 23 and 22 before 22.12 are not supported for development.
+- **Runtime** of the built library: it only needs `TextDecoder`, `Object.hasOwn` and, for live mode, global `fetch`. No separate runtime floor has been tested; treat the development range as the supported range.
+- The CI workflow runs on Node 20.19.0, 22.12.0, latest 22 and latest 24. It has not run yet because this repository has not been pushed anywhere. Locally everything was run on Node 24.16 only.
 - Node 20 is end-of-life. Prefer 22 or 24.
 
 ## Run it
@@ -55,7 +60,9 @@ Output (one JSON event per line):
 
 The CLI also reads stdin (`-` as the file name). `--strict` makes malformed chunks fail the run instead of being skipped with a warning on stderr.
 
-Exit codes: `0` success, `1` exception (for example `--strict` on bad input, or a missing file), `2` usage error or missing key/model (nothing is sent), `3` the stream finished with reason `"error"`. The finish line is still printed in that case.
+Exit codes: `0` success, `1` exception (for example `--strict` on bad input, a file that cannot be opened, or a live HTTP error status), `2` usage error (nothing is opened or sent), `3` the stream finished with reason `"error"`, including a read failure in the middle of the stream. The finish line is still printed in that case.
+
+The whole command line is validated before any file is opened or request is sent. Offline mode takes exactly `<provider> <file|->` and rejects `--model` and `--prompt`. `--live` takes no positional arguments and needs `--model`. Unknown options and options missing their value are usage errors.
 
 ### Library use
 
@@ -74,17 +81,18 @@ for await (const event of normalizeStream("openai", createReadStream(file), { on
 
 From another project, use `npm pack` here and install the resulting tarball. The package is marked private and is not on npm.
 
-Other entry points: `normalizeSse(provider, wholeBody)` returns an array synchronously, and `createNormalizer(provider)` gives a push-based `{ push(text), end(), finished }`. A stream source must yield only strings or only `Uint8Array` chunks; mixing them throws a `TypeError`, because pending UTF-8 bytes and strings cannot be ordered safely.
+Other entry points: `normalizeSse(provider, wholeBody)` returns an array synchronously, and `createNormalizer(provider)` gives a push-based `{ push(text), end(), fail(message), finished }`. A stream source must yield only strings or only `Uint8Array` chunks; mixing them throws a `TypeError`, because pending UTF-8 bytes and strings cannot be ordered safely.
 
 ### Optional live mode
 
 ```sh
-OPENAI_API_KEY=...    node dist/cli.js --live openai    --model <model-id>
-ANTHROPIC_API_KEY=... node dist/cli.js --live anthropic --model <model-id>
-GEMINI_API_KEY=...    node dist/cli.js --live gemini    --model <model-id> --prompt "Weather in Vienna?"
+export OPENAI_API_KEY="..."      # or ANTHROPIC_API_KEY / GEMINI_API_KEY
+MODEL="your-model-id"
+node dist/cli.js --live openai --model "$MODEL"
+node dist/cli.js --live gemini --model "$MODEL" --prompt "Weather in Vienna?"
 ```
 
-It sends one streaming request with a single `get_weather` tool and prints the normalised events. There is no default model: model IDs get renamed and retired, so you pick a current one. Without the key or `--model` it exits with code 2 before sending anything. The tests drive this code path with a stub `fetch` only.
+It sends one streaming request with a single `get_weather` tool and prints the normalised events. There is no default model: model IDs get renamed and retired. The model you choose must support streaming with function tools on the exact endpoint used here: OpenAI Chat Completions (`/v1/chat/completions`; some newer OpenAI models only offer tool calling through the Responses API, which this demo does not use), Anthropic Messages (`/v1/messages`), or Gemini Developer API `streamGenerateContent`. Without the key or `--model` it exits with code 2 before sending anything. The tests check the exact request (method, URL, headers, body) for each provider with a stub `fetch`, and never touch the network.
 
 ## What is real and what is not
 
@@ -97,9 +105,10 @@ It sends one streaming request with a single `get_weather` tool and prints the n
 
 - **A clean finish needs the provider's terminal marker.** For OpenAI that is `data: [DONE]`, for Anthropic `message_stop`. Gemini has no marker, so a candidate `finishReason` (or a prompt block) followed by end of input counts. If input ends before that, `finish` has reason `"error"` even if the model's stop reason already arrived, and a warning is reported.
 - **SSE framing follows the spec.** An event without its terminating blank line at end of input is discarded (with a warning), never dispatched. One leading BOM is stripped, the same way for string and byte input.
-- **Interrupted tool calls get no `tool-call-end`.** If the stream errors or ends before the provider closes a call (OpenAI `finish_reason`, Anthropic `content_block_stop`), the call is dropped and `finish` has reason `"error"`. A `tool-call-start` without a matching end therefore means the call is incomplete.
+- **Incomplete tool calls get no `tool-call-end`.** A call is dropped if the stream errors or ends before the provider closes it (OpenAI `finish_reason`, Anthropic `content_block_stop`), or if the response then finishes with anything other than `"stop"` or `"tool-calls"` (for example OpenAI `length`, Anthropic `max_tokens`). A `tool-call-start` without a matching end therefore means the call is incomplete. For Anthropic this means `tool-call-end` arrives with `message_delta`, slightly after `content_block_stop`.
+- **Routing indexes are validated.** An OpenAI choice or tool call, Gemini candidate, or Anthropic content block whose `index` is present but not a non-negative integer is skipped with a warning (an error in strict mode), so it cannot change another call or candidate. Only an omitted Gemini candidate index defaults to 0.
 - A `data:` payload that is not valid JSON, or not a JSON object, is skipped and reported through `onWarning`. With `strict: true` a `NormalizeError` is thrown instead. Truncation also throws in strict mode.
-- If a closed call's accumulated arguments are not valid JSON, `tool-call-end` carries `args: null` plus a warning. A closed call with no argument text gets `args: {}`.
+- If a completed call's arguments are not a valid JSON object (including whitespace-only text, arrays, scalars, and Gemini `args: null`), `tool-call-end` carries `args: null` plus a warning; strict mode throws. A call with no argument text at all, or a Gemini call without `args`, gets `args: {}`.
 - Valid JSON with unexpected fields or types is read defensively. Unknown Anthropic event types and `ping` are ignored without a warning, as Anthropic's docs ask clients to do. Deltas for Anthropic blocks this library does not surface (thinking, `server_tool_use`, ...) are skipped silently; a delta for a block index that was never started is warned about.
 - An in-stream provider error (OpenAI or Gemini `{"error": ...}`, Anthropic `event: error`) ends the stream with `finish` reason `"error"` and the provider's message.
 
@@ -111,10 +120,11 @@ It sends one streaming request with a single `get_weather` tool and prints the n
 | `tool-calls` | `tool_calls`, legacy `function_call` | `tool_use` | `STOP` when a `functionCall` was seen |
 | `length` | `length` | `max_tokens`, `model_context_window_exceeded` | `MAX_TOKENS` |
 | `content-filter` | `content_filter`, or `stop` after refusal text | `refusal` | `SAFETY`, `RECITATION`, `IMAGE_*` filters, `promptFeedback.blockReason`, ... |
+| `error` | in-stream error object | `event: error` | in-stream error object, `MALFORMED_FUNCTION_CALL`, `UNEXPECTED_TOOL_CALL`, `TOO_MANY_TOOL_CALLS`, `MISSING_THOUGHT_SIGNATURE`, `MALFORMED_RESPONSE` (with `finishMessage` when sent) |
 | usage | final chunk with `stream_options.include_usage` | `message_start` input + `message_delta` output | last `usageMetadata` |
 | tool call id | `tool_calls[].id` (`function_call` for the legacy form) | `tool_use.id` | `functionCall.id`, or generated `gemini_call_N` |
 
-Unknown finish reasons map to `"other"`. OpenAI refusal text (`delta.refusal`) is emitted as `text-delta` so it is not lost.
+Unknown or unclassified finish reasons (including Gemini `OTHER`, and strings like `toString`) map to `"other"`. OpenAI refusal text (`delta.refusal`) is emitted as `text-delta` so it is not lost.
 
 ## Limitations
 

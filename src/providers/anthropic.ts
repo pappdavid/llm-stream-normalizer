@@ -1,4 +1,4 @@
-import { Finisher, ToolCalls, num, obj, str, type Context } from "../shared.js";
+import { Finisher, ToolCalls, index, mapReason, num, obj, str, type Context } from "../shared.js";
 import type { Adapter, FinishReason } from "../types.js";
 
 const REASONS: Record<string, FinishReason> = {
@@ -17,6 +17,9 @@ const REASONS: Record<string, FinishReason> = {
  * and message_stop, which is required for a clean finish. Only `text` and client `tool_use`
  * blocks are surfaced; deltas of other known blocks (thinking, server_tool_use, ...) are
  * skipped silently. `ping` and unknown event types are ignored, as the docs recommend.
+ * A tool_use block closed by content_block_stop is only reported once message_delta brings a
+ * `tool_use` / `end_turn` style stop reason; on `max_tokens` etc. it is dropped as possibly cut off.
+ * Block events with an invalid `index` are skipped with a warning.
  */
 export function anthropicAdapter(ctx: Context): Adapter {
   const tools = new ToolCalls(ctx);
@@ -34,7 +37,12 @@ export function anthropicAdapter(ctx: Context): Adapter {
     data(data) {
       const msg = ctx.parseData(data);
       if (!msg) return [];
-      const index = num(msg.index);
+      const blockIndex = index(msg.index);
+      if (String(msg.type).startsWith("content_block_") && blockIndex === undefined) {
+        ctx.warn(`skipped ${String(msg.type)} with invalid index ${JSON.stringify(msg.index)}`);
+        return [];
+      }
+      const i = blockIndex ?? -1;
 
       switch (msg.type) {
         case "message_start": {
@@ -47,21 +55,21 @@ export function anthropicAdapter(ctx: Context): Adapter {
         case "content_block_start": {
           const block = obj(msg.content_block);
           if (block.type === "tool_use") {
-            const id = str(block.id) ?? `toolu_${index}`;
-            blocks.set(index, id);
+            const id = str(block.id) ?? `toolu_${i}`;
+            blocks.set(i, id);
             return tools.start(id, str(block.name) ?? "");
           }
-          blocks.set(index, null);
+          blocks.set(i, null);
           const text = block.type === "text" ? str(block.text) : undefined;
           return text ? [{ type: "text-delta", text }] : [];
         }
         case "content_block_delta": {
           const delta = obj(msg.delta);
-          if (!blocks.has(index)) {
-            ctx.warn(`content_block_delta for block ${index}, which was never started`);
+          if (!blocks.has(i)) {
+            ctx.warn(`content_block_delta for block ${i}, which was never started`);
             return [];
           }
-          const toolId = blocks.get(index);
+          const toolId = blocks.get(i);
           if (delta.type === "text_delta") {
             const text = str(delta.text);
             return text ? [{ type: "text-delta", text }] : [];
@@ -70,18 +78,19 @@ export function anthropicAdapter(ctx: Context): Adapter {
           return [];
         }
         case "content_block_stop": {
-          const toolId = blocks.get(index);
-          blocks.delete(index);
-          return toolId ? tools.end(toolId) : [];
+          const toolId = blocks.get(i);
+          blocks.delete(i);
+          if (toolId) tools.close(toolId);
+          return [];
         }
         case "message_delta": {
           const reason = str(obj(msg.delta).stop_reason);
-          if (reason !== undefined) fin.reason = REASONS[reason] ?? "other";
+          const out = reason === undefined ? [] : tools.settle((fin.reason = mapReason(REASONS, reason)));
           const usage = obj(msg.usage);
           if (typeof usage.output_tokens === "number") outputTokens = usage.output_tokens;
           if (typeof usage.input_tokens === "number") inputTokens = usage.input_tokens;
           syncUsage();
-          return [];
+          return out;
         }
         case "message_stop":
           return fin.complete();
@@ -94,5 +103,6 @@ export function anthropicAdapter(ctx: Context): Adapter {
       }
     },
     end: () => fin.eof(),
+    fail: (message) => fin.fail(message),
   };
 }

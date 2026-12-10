@@ -33,4 +33,6 @@ export class NormalizeError extends Error {
 export interface Adapter {
   data(data: string, event: string | undefined): NormalizedEvent[];
   end(): NormalizedEvent[];
+  /** The input itself failed (e.g. the connection dropped). */
+  fail(message: string): NormalizedEvent[];
 }

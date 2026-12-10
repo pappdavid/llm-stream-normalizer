@@ -67,11 +67,26 @@ describe("CLI", () => {
     [["--live", "anthropic"], { ANTHROPIC_API_KEY: "k" }, "--model"],
     [["--live", "nope", "--model", "m"], {}, "unknown provider"],
     [["openai"], {}, "Usage"],
+    [["openai", "a.sse", "extra.sse"], {}, "Usage"],
+    [["--live", "openai", "--model", "m", "openai", "fixtures/openai/text.sse"], { OPENAI_API_KEY: "k" }, "does not take"],
+    [["--live", "openai", "--model", "m", "-"], { OPENAI_API_KEY: "k" }, "does not take"],
+    [["openai", "-", "--model", "m"], { OPENAI_API_KEY: "k" }, "only apply to --live"],
+    [["openai", "-", "--prompt", "hi"], {}, "only apply to --live"],
+    [["--live", "openai", "--model"], { OPENAI_API_KEY: "k" }, "argument missing"],
+    [["--live", "openai", "--model", "--strict"], { OPENAI_API_KEY: "k" }, "ambiguous"],
+    [["openai", "-", "--bogus"], {}, "Unknown option"],
   ])("exits 2 without sending a request: %j", async (argv, env, message) => {
     const h = harness([], env);
     expect(await runCli(argv, h.io)).toBe(2);
     expect(h.err.join("\n")).toContain(message);
     expect(h.requests).toEqual([]);
+  });
+
+  it("exits 3 on a Gemini failure finish reason, keeping finishMessage", async () => {
+    const frame = { candidates: [{ index: 0, content: { parts: [] }, finishReason: "MALFORMED_RESPONSE", finishMessage: "bad output" }] };
+    const h = harness([`data: ${JSON.stringify(frame)}\n\n`]);
+    expect(await runCli(["gemini", "-"], h.io)).toBe(3);
+    expect(h.events()).toEqual([{ type: "finish", reason: "error", error: "MALFORMED_RESPONSE: bad output" }]);
   });
 
   it("live mode streams through the injected fetch (stubbed, offline)", async () => {

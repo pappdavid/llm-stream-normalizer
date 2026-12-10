@@ -53,3 +53,18 @@ describe("SseParser", () => {
     expect(parseAll("data: a\n\n", "﻿data: x\n\n").messages).toEqual([{ event: undefined, data: "a" }]);
   });
 });
+
+describe("SseParser performance", () => {
+  it("handles a 300 KB line fed one character at a time in linear time", () => {
+    const payload = "x".repeat(300_000);
+    const text = `data: ${payload}\n\n`;
+    const p = new SseParser();
+    const t0 = performance.now();
+    const out: SseMessage[] = [];
+    for (const ch of text) out.push(...p.push(ch));
+    const ms = performance.now() - t0;
+    expect(out).toEqual([{ event: undefined, data: payload }]);
+    // The old quadratic version needed several seconds here; linear scanning takes tens of ms.
+    expect(ms).toBeLessThan(2000);
+  });
+});

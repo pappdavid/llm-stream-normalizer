@@ -158,3 +158,65 @@ describe("decoding", () => {
     await expect(collect("openai", [o.subarray(0, 1), "!", o.subarray(1)])).rejects.toThrow(TypeError);
   });
 });
+
+describe("tool calls cut off by a non-completing finish reason are dropped", () => {
+  const start = 'data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"c1","function":{"name":"f","arguments":""}}]}}]}\n\n';
+  const args = (a: string) => `data: ${JSON.stringify({ choices: [{ index: 0, delta: { tool_calls: [{ index: 0, function: { arguments: a } }] } }] })}\n\n`;
+  const stop = (r: string) => `data: {"choices":[{"index":0,"delta":{},"finish_reason":"${r}"}]}\n\ndata: [DONE]\n\n`;
+
+  it.each([
+    ["no arguments", ""],
+    ["partial JSON", args('{"city": "Bud')],
+    ["parseable JSON", args('{"city": "Budapest"}')],
+  ])("openai length with %s: no tool-call-end, reason preserved, no warning", (_, frames) => {
+    for (const [raw, reason] of [["length", "length"], ["content_filter", "content-filter"]] as const) {
+      const { warnings, options } = warningsOf();
+      const events = normalizeSse("openai", start + frames + stop(raw), options);
+      expect(types(events)).not.toContain("tool-call-end");
+      expect(events.at(-1)).toEqual({ type: "finish", reason });
+      expect(warnings).toEqual([]);
+    }
+  });
+
+  it.each([
+    ["MAX_TOKENS", "length"],
+    ["MALFORMED_FUNCTION_CALL", "error"],
+  ])("gemini functionCall followed by %s: no tool-call-end", (raw, reason) => {
+    const call = { index: 0, content: { role: "model", parts: [{ functionCall: { name: "f", args: { a: 1 } } }] } };
+    const body = `data: ${JSON.stringify({ candidates: [call] })}\n\ndata: ${JSON.stringify({ candidates: [{ index: 0, finishReason: raw }] })}\n\n`;
+    const events = normalizeSse("gemini", body);
+    expect(types(events)).toEqual(["tool-call-start", "tool-call-delta", "finish"]);
+    expect(events.at(-1)).toMatchObject({ reason });
+  });
+
+  it("anthropic max_tokens after a closed tool block: no tool-call-end, reason length", () => {
+    const body = fixture("anthropic", "tool-call").replace('"stop_reason":"tool_use"', '"stop_reason":"max_tokens"');
+    const events = normalizeSse("anthropic", body, { strict: true });
+    expect(types(events)).not.toContain("tool-call-end");
+    expect(events.at(-1)).toMatchObject({ type: "finish", reason: "length" });
+  });
+});
+
+describe("source failures", () => {
+  async function* failingSource(...parts: string[]) {
+    yield* parts;
+    throw new Error("connection reset");
+  }
+
+  it("a source that rejects after yielding text finishes with reason error", async () => {
+    const first = frames(fixture("openai", "text")).slice(0, 2).map((f) => `${f}\n\n`);
+    const events: NormalizedEvent[] = [];
+    for await (const e of normalizeStream("openai", failingSource(...first))) events.push(e);
+    expect(events).toEqual([
+      { type: "text-delta", text: '"Good morning"' },
+      { type: "finish", reason: "error", error: "source failed: connection reset" },
+    ]);
+  });
+
+  it("library validation errors still throw (strict mode)", async () => {
+    const run = async () => {
+      for await (const _ of normalizeStream("openai", failingSource("data: {bad\n\n"), { strict: true })) void _;
+    };
+    await expect(run()).rejects.toThrow("malformed JSON chunk");
+  });
+});

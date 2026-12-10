@@ -9,7 +9,8 @@ export interface SseMessage {
  * One leading BOM is stripped. An event is only dispatched at its terminating blank line.
  */
 export class SseParser {
-  private buffer = "";
+  /** Pieces of the current unfinished line; joined once when its terminator arrives (linear time). */
+  private partial: string[] = [];
   private dataLines: string[] = [];
   private event: string | undefined;
   private started = false;
@@ -24,10 +25,16 @@ export class SseParser {
     // A chunk ending in "\r" already ended its line; skip the "\n" of a CRLF split across chunks.
     if (this.skipLF && text.startsWith("\n")) text = text.slice(1);
     this.skipLF = text.endsWith("\r");
-    const lines = (this.buffer + text).split(/\r\n|\r|\n/);
-    this.buffer = lines.pop() ?? "";
     const out: SseMessage[] = [];
-    for (const line of lines) this.line(line, out);
+    const eol = /\r\n|\r|\n/g;
+    let start = 0;
+    for (let m = eol.exec(text); m !== null; m = eol.exec(text)) {
+      this.partial.push(text.slice(start, m.index));
+      this.line(this.partial.join(""), out);
+      this.partial = [];
+      start = m.index + m[0].length;
+    }
+    if (start < text.length) this.partial.push(text.slice(start));
     return out;
   }
 
@@ -36,8 +43,8 @@ export class SseParser {
    * never dispatched. Returns true if such incomplete data was thrown away.
    */
   end(): boolean {
-    const incomplete = this.buffer !== "" || this.dataLines.length > 0;
-    this.buffer = "";
+    const incomplete = this.partial.length > 0 || this.dataLines.length > 0;
+    this.partial = [];
     this.dataLines = [];
     this.event = undefined;
     return incomplete;

@@ -16,6 +16,8 @@ export interface Normalizer {
   push(text: string): NormalizedEvent[];
   /** Signal end of input. */
   end(): NormalizedEvent[];
+  /** The input source failed; finish with reason "error" and this message. */
+  fail(message: string): NormalizedEvent[];
   /** True once the finish event has been emitted. All later input is ignored. */
   readonly finished: boolean;
 }
@@ -52,6 +54,7 @@ export function createNormalizer(provider: Provider, options: NormalizeOptions =
       if (sse.end()) ctx.warn("discarded an incomplete SSE event at end of input");
       return take([() => adapter.end()]);
     },
+    fail: (message) => (finished ? [] : take([() => adapter.fail(message)])),
     get finished() {
       return finished;
     },
@@ -67,6 +70,8 @@ export function normalizeSse(provider: Provider, body: string, options?: Normali
 /**
  * Normalise an async stream (e.g. a fetch response body or a file stream). The source must yield
  * only strings or only Uint8Array chunks. Reading stops as soon as the finish event is emitted.
+ * If the source itself throws (e.g. a dropped connection), the stream finishes with reason "error".
+ * Errors raised by this library (strict-mode NormalizeError, mixed-chunk TypeError) are thrown.
  */
 export async function* normalizeStream(
   provider: Provider,
@@ -75,12 +80,31 @@ export async function* normalizeStream(
 ): AsyncGenerator<NormalizedEvent> {
   const n = createNormalizer(provider, options);
   const decoder = new TextDecoder("utf-8", { ignoreBOM: true }); // SseParser strips the BOM itself
+  const it = source[Symbol.asyncIterator]();
   let kind: "string" | "bytes" | undefined;
-  for await (const chunk of source) {
-    const k = typeof chunk === "string" ? "string" : "bytes";
-    if ((kind ??= k) !== k) throw new TypeError("source must yield only strings or only Uint8Array chunks");
-    yield* n.push(typeof chunk === "string" ? chunk : decoder.decode(chunk, { stream: true }));
-    if (n.finished) return;
+  let exhausted = false;
+  try {
+    for (;;) {
+      let next: IteratorResult<string | Uint8Array>;
+      try {
+        next = await it.next();
+      } catch (err) {
+        exhausted = true;
+        yield* n.fail(`source failed: ${err instanceof Error ? err.message : String(err)}`);
+        return;
+      }
+      if (next.done) {
+        exhausted = true;
+        break;
+      }
+      const chunk = next.value;
+      const k = typeof chunk === "string" ? "string" : "bytes";
+      if ((kind ??= k) !== k) throw new TypeError("source must yield only strings or only Uint8Array chunks");
+      yield* n.push(typeof chunk === "string" ? chunk : decoder.decode(chunk, { stream: true }));
+      if (n.finished) return;
+    }
+  } finally {
+    if (!exhausted) await it.return?.();
   }
   yield* n.push(decoder.decode());
   yield* n.end();

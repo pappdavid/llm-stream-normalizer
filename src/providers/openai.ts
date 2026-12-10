@@ -1,4 +1,4 @@
-import { Finisher, ToolCalls, arr, isObj, num, obj, str, type Context } from "../shared.js";
+import { Finisher, ToolCalls, arr, index, isObj, mapReason, num, obj, str, type Context } from "../shared.js";
 import type { Adapter, FinishReason, NormalizedEvent } from "../types.js";
 
 const REASONS: Record<string, FinishReason> = {
@@ -13,9 +13,10 @@ const REASONS: Record<string, FinishReason> = {
  * OpenAI Chat Completions streaming (`stream: true`).
  * Each SSE `data:` line is a `chat.completion.chunk`; the stream is only complete at `data: [DONE]`.
  * With `stream_options.include_usage`, a chunk with empty `choices` carries usage before `[DONE]`.
- * Tool calls are closed by `finish_reason`. Legacy `delta.function_call` is handled as one tool call.
+ * Tool calls are closed by `finish_reason` and only reported on `stop` / `tool_calls`; on `length` or
+ * `content_filter` they are dropped. Legacy `delta.function_call` is handled as one tool call.
  * Refusal text is emitted as text, and a refused `stop` becomes "content-filter".
- * Only choice index 0 is normalised.
+ * Only choice index 0 is normalised; choices or tool calls with an invalid index are skipped with a warning.
  */
 export function openaiAdapter(ctx: Context): Adapter {
   const tools = new ToolCalls(ctx);
@@ -48,7 +49,10 @@ export function openaiAdapter(ctx: Context): Adapter {
         fin.usage = { inputTokens: num(chunk.usage.prompt_tokens), outputTokens: num(chunk.usage.completion_tokens) };
       }
       for (const choice of arr(chunk.choices)) {
-        if (!isObj(choice) || num(choice.index) !== 0) continue;
+        if (!isObj(choice)) continue;
+        const choiceIndex = index(choice.index);
+        if (choiceIndex === undefined) ctx.warn(`skipped choice with invalid index ${JSON.stringify(choice.index)}`);
+        if (choiceIndex !== 0) continue;
         const delta = obj(choice.delta);
         const content = str(delta.content);
         if (content) out.push({ type: "text-delta", text: content });
@@ -58,18 +62,23 @@ export function openaiAdapter(ctx: Context): Adapter {
           out.push({ type: "text-delta", text: refusal });
         }
         for (const tc of arr(delta.tool_calls)) {
-          if (isObj(tc)) out.push(...call(String(num(tc.index)), str(tc.id), obj(tc.function)));
+          if (!isObj(tc)) continue;
+          const tcIndex = index(tc.index);
+          if (tcIndex === undefined) ctx.warn(`skipped tool call fragment with invalid index ${JSON.stringify(tc.index)}`);
+          else out.push(...call(String(tcIndex), str(tc.id), obj(tc.function)));
         }
         if (isObj(delta.function_call)) out.push(...call("legacy", "function_call", delta.function_call));
 
         const reason = str(choice.finish_reason);
         if (reason !== undefined) {
-          fin.reason = refused && reason === "stop" ? "content-filter" : (REASONS[reason] ?? "other");
-          out.push(...tools.endAll());
+          fin.reason = refused && reason === "stop" ? "content-filter" : mapReason(REASONS, reason);
+          tools.closeAll();
+          out.push(...tools.settle(fin.reason));
         }
       }
       return out;
     },
     end: () => fin.eof(),
+    fail: (message) => fin.fail(message),
   };
 }
